@@ -258,6 +258,106 @@ def _stash_local_changes_if_needed(
     return stash_ref
 
 
+def _tracked_names(git_cmd) -> Optional[set[str]]:
+    """Tracked paths that differ from HEAD, or None when git cannot say.
+
+    ``merge --ff-only`` names these as "would be overwritten". Untracked files
+    are a different error and stay out of this set.
+    """
+    from hermes_cli.update_cmd import _git_run
+
+    diff = _git_run(git_cmd, ["diff", "--name-only", "HEAD"])
+    if diff.returncode != 0:
+        return None
+    return {line.strip() for line in diff.stdout.splitlines() if line.strip()}
+
+
+def _stash_tracked_names(git_cmd, ref: str) -> Optional[set[str]]:
+    """Tracked paths stored in stash commit *ref*, or None when git cannot say."""
+    from hermes_cli.update_cmd import _git_run
+
+    show = _git_run(git_cmd, ["stash", "show", "--name-only", ref])
+    if show.returncode != 0:
+        return None
+    return {line.strip() for line in show.stdout.splitlines() if line.strip()}
+
+
+def _park_tracked_leftover_for_ff(git_cmd, target_sha: str) -> str:
+    """Save a tracked leftover that blocks ``merge --ff-only``, then clear the way to *target_sha*.
+
+    ``git stash push`` can exit 0 ("Saved working directory and index state")
+    and leave the path modified. HEAD is still an ancestor of the target, so
+    that is not divergence. The bytes go into a new autostash first. Reset
+    runs only when every path that is still dirty is in that stash; otherwise
+    the worktree is left alone.
+
+    A path still dirty after ``reset --hard`` differs from HEAD only by how git normalizes it (a
+    blob committed with CRLF under ``eol=lf``: no checkout of HEAD makes it clean). The stash
+    holds its bytes, so it takes the target's version, which the fast-forward would write anyway.
+
+    Returns ``retry`` when nothing in the way of the fast-forward is left, ``untouched`` when
+    nothing safe to clear was saved, ``reset`` when a reset ran and a path still could not be
+    cleared.
+    """
+    from hermes_cli.update_cmd import _git_run, _m
+
+    dirty = _tracked_names(git_cmd)
+    if not dirty:
+        return "untouched"
+    cwd = Path(_m().PROJECT_ROOT)
+    prev_probe = _git_run(git_cmd, ["rev-parse", "--verify", "refs/stash"])
+    prev = (prev_probe.stdout or "").strip()
+    name = datetime.now(UTC).strftime(f"{_AUTOSTASH_NAME_PREFIX}%Y%m%d-%H%M%S")
+    try:
+        ref = _push_stash(git_cmd, cwd, name, prev)
+    except subprocess.CalledProcessError:
+        return "untouched"
+    if not ref or ref == prev:
+        return "untouched"
+    still = _tracked_names(git_cmd)
+    if not still:
+        _note_parked_leftover(git_cmd, cwd, ref, target_sha)
+        return "retry"
+    saved = _stash_tracked_names(git_cmd, ref)
+    # A path still dirty and absent from the stash is not ours to delete.
+    if saved is None or not still <= saved:
+        short = ref[:12]
+        print(f"→ Left the tracked leftover in place (stash {short} does not hold every dirty path).")
+        return "untouched"
+    # Path coverage alone is insufficient: a second writer can change the
+    # same file after stash push saved its earlier bytes.
+    pathspec = ["--", *sorted(still)]
+    if (_git_run(git_cmd, ["diff", "--quiet", ref, *pathspec]).returncode != 0
+            or _git_run(git_cmd, ["diff", "--cached", "--quiet", "HEAD", *pathspec]).returncode != 0):
+        print("→ Tracked leftover changed after the stash; leaving newer edits untouched.")
+        return "untouched"
+    _reset_hard(git_cmd, cwd)
+    phantom = _tracked_names(git_cmd)
+    if phantom and (not phantom <= saved or _git_run(
+            git_cmd, ["checkout", target_sha, "--", *sorted(phantom)]).returncode != 0):
+        short = ref[:12]
+        print(f"→ Stashed a tracked leftover (stash {short}) but the worktree is still dirty.")
+        return "reset"
+    _note_parked_leftover(git_cmd, cwd, ref, target_sha, saved)
+    return "retry"
+
+
+def _note_parked_leftover(git_cmd, cwd: Path, ref: str, target_sha: str, saved=None) -> None:
+    """Report the parked stash, or drop it when the target already carries every byte it holds."""
+    from hermes_cli.update_cmd import _git_run
+
+    paths = sorted(saved if saved is not None else (_stash_tracked_names(git_cmd, ref) or ()))
+    selector = _resolve_stash_selector(git_cmd, cwd, ref) if paths else None
+    if (selector is not None
+            and _git_run(git_cmd, ["diff", "--quiet", ref, target_sha, "--", *paths]).returncode == 0
+            and _git_run(git_cmd, ["stash", "drop", selector]).returncode == 0):
+        print(f"→ {', '.join(paths)} blocked the update; the new version has the same content, so it was replaced.")
+        return
+    short = ref[:12]
+    print(f"→ Parked a tracked leftover that blocked the fast-forward (stash {short}).")
+    print(f"  Your version is saved: `git -C {cwd} stash show -p {short}` shows it.")
+
+
 def _push_stash(git_cmd: list[str], cwd: Path, stash_name: str, prev_stash: str, leave=()) -> str:
     """``git stash push``; the stash commit. Raises when nothing was saved; resets tracked leftovers
     when a push saved everything but could not clean up. Untracked entries in *leave* stay on disk
@@ -272,11 +372,15 @@ def _push_stash(git_cmd: list[str], cwd: Path, stash_name: str, prev_stash: str,
     if push.returncode != 0:
         if not stash_created:
             # No entry created: changes NOT saved — bail before touching HEAD.
-            print("✗ Could not stash local changes — update aborted.")
+            print("✗ Could not stash local changes — update aborted. Nothing was changed.")
             _print_first_line(push.stderr)
-            print("  Commit, stash, or clean up your local changes manually, then re-run `hermes update`.")
-            print("  (An index entry from `git add -N` is the usual cause of this error; `git add` the")
-            print("   paths it names, or `git reset` them, and the update will proceed.)")
+            if "Permission denied" in (push.stderr or ""):
+                # Intent-to-add entries are promoted before the push, so an unreadable file is
+                # what is left to name here (a key file another account owns, say).
+                print("  Git cannot read the file named above. Give your user read access to it, or move it")
+                print(f"  out of {cwd}, then re-run `hermes update`.")
+            else:
+                print("  Commit, stash, or clean up your local changes manually, then re-run `hermes update`.")
             raise subprocess.CalledProcessError(push.returncode, push.args, output=push.stdout, stderr=push.stderr)
         # Non-zero but entry created: push saved everything yet couldn't delete some untracked files
         # (e.g. root-owned dir). Not a failure — continue.
